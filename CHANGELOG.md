@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.5 — 2026-12-15
+
+- **Every write is reported, failures too:** `daikin_fwecsa_modbus_written`
+  now fires once per write sequence however it ends, before the error reaches
+  the caller, and carries an `outcome`: `applied`, `not_applied`, `no_answer`
+  (a read or the write timed out or the link was down), `refused` (the unit
+  answered with a Modbus exception) or `held_back` (the integration's own write
+  limit). `old` and `read_back` are `null` when they could not be read. A
+  schedule's failed write, which has no one to see its error, can now be
+  heard. A write that was not needed (the value is already so) and a request
+  refused for being invalid or not allowed still fire nothing. The write log
+  keeps failures too.
+
 ## 0.1.4 — 2026-11-06
 
 - **Home Assistant 2026.11:** the climate entity provides the native

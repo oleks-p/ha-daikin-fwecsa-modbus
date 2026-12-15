@@ -4,8 +4,14 @@ from __future__ import annotations
 
 import pytest
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from pytest_homeassistant_custom_component.common import async_capture_events
 
 from custom_components.daikin_fwecsa_modbus.const import EVENT_WRITTEN, WRITE_MIN_INTERVAL
+from custom_components.daikin_fwecsa_modbus.registers import Table
+from custom_components.daikin_fwecsa_modbus.transport import (
+    FwecsaIllegalError,
+    FwecsaTransientError,
+)
 
 
 def _gate(entry):
@@ -89,3 +95,134 @@ async def test_not_applied_names_the_consent_coil(hass, fake, writes_on, setup_i
     with pytest.raises(HomeAssistantError) as err:
         await _gate(setup_integration).async_write("single_setpoint", 22)
     assert err.value.translation_key == "write_not_applied"
+
+
+# Every write sequence reports its outcome, failures included: a schedule's
+# failed write has no one to see the error, so the event is how it is heard.
+
+def _fail(entry, method, error, *, nth=1):
+    """Make the nth call of a bus method raise `error` (1 = the first)."""
+    bus = entry.runtime_data.coordinator.bus
+    real, calls = getattr(bus, method), []
+
+    async def wrapper(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == nth:
+            raise error
+        return await real(*args, **kwargs)
+
+    setattr(bus, method, wrapper)
+
+
+def _illegal():
+    return FwecsaIllegalError(Table.HOLDING, 3, 1, 2)
+
+
+async def test_a_write_taken_is_applied(hass, fake, writes_on, setup_integration):
+    events = async_capture_events(hass, EVENT_WRITTEN)
+    await _gate(setup_integration).async_write("heating_setpoint", 20.5)
+    await hass.async_block_till_done()
+    assert len(events) == 1
+    data = events[0].data
+    assert (data["outcome"], data["applied"], data["read_back"], data["new"]) == (
+        "applied", True, 20.5, 20.5)
+    assert data["entry_id"] == setup_integration.entry_id
+
+
+async def test_a_write_read_back_different_is_not_applied(hass, fake, writes_on,
+                                                          setup_integration):
+    events = async_capture_events(hass, EVENT_WRITTEN)
+    fake.ignore.add(("holding", 6))
+    with pytest.raises(HomeAssistantError) as err:
+        await _gate(setup_integration).async_write("single_setpoint", 22)
+    await hass.async_block_till_done()
+    assert err.value.translation_key == "write_not_applied"
+    assert [(e.data["outcome"], e.data["applied"]) for e in events] == [("not_applied", False)]
+    assert events[0].data["read_back"] == 23.0
+
+
+async def test_a_write_with_no_answer_is_reported_before_the_error(hass, fake, writes_on,
+                                                                    setup_integration):
+    events = async_capture_events(hass, EVENT_WRITTEN)
+    _fail(setup_integration, "write", FwecsaTransientError("timeout"))
+    with pytest.raises(HomeAssistantError) as err:
+        await _gate(setup_integration).async_write("heating_setpoint", 20.5)
+    await hass.async_block_till_done()
+    assert err.value.translation_key == "write_failed"
+    assert len(events) == 1
+    assert (events[0].data["outcome"], events[0].data["read_back"]) == ("no_answer", None)
+    assert events[0].data["old"] == 21.0 and events[0].data["applied"] is False
+
+
+async def test_a_read_back_with_no_answer_is_no_answer(hass, fake, writes_on, setup_integration):
+    events = async_capture_events(hass, EVENT_WRITTEN)
+    _fail(setup_integration, "read", FwecsaTransientError("timeout"), nth=2)
+    with pytest.raises(HomeAssistantError) as err:
+        await _gate(setup_integration).async_write("heating_setpoint", 20.5)
+    await hass.async_block_till_done()
+    assert err.value.translation_key == "write_failed"
+    assert len(events) == 1
+    data = events[0].data
+    assert (data["outcome"], data["read_back"], data["old"], data["applied"]) == (
+        "no_answer", None, 21.0, False)
+
+
+async def test_a_read_before_with_no_answer_is_no_answer(hass, fake, writes_on,
+                                                         setup_integration):
+    events = async_capture_events(hass, EVENT_WRITTEN)
+    _fail(setup_integration, "read", FwecsaTransientError("timeout"))
+    with pytest.raises(HomeAssistantError) as err:
+        await _gate(setup_integration).async_write("heating_setpoint", 20.5)
+    await hass.async_block_till_done()
+    assert err.value.translation_key == "write_failed"
+    assert fake.writes == []
+    assert len(events) == 1
+    assert (events[0].data["outcome"], events[0].data["old"]) == ("no_answer", None)
+
+
+async def test_a_refused_write_is_refused(hass, fake, writes_on, setup_integration):
+    events = async_capture_events(hass, EVENT_WRITTEN)
+    _fail(setup_integration, "write", _illegal())
+    with pytest.raises(HomeAssistantError) as err:
+        await _gate(setup_integration).async_write("heating_setpoint", 20.5)
+    await hass.async_block_till_done()
+    assert err.value.translation_key == "write_refused"
+    assert [(e.data["outcome"], e.data["applied"]) for e in events] == [("refused", False)]
+
+
+async def test_a_write_over_the_limit_is_held_back(hass, fake, writes_on, setup_integration):
+    gate = _gate(setup_integration)
+    await gate.async_write("cooling_setpoint", 25)
+    events = async_capture_events(hass, EVENT_WRITTEN)
+    with pytest.raises(HomeAssistantError) as err:
+        await gate.async_write("cooling_setpoint", 26)
+    await hass.async_block_till_done()
+    assert err.value.translation_key == "rate_limited"
+    assert len(events) == 1
+    data = events[0].data
+    assert (data["outcome"], data["applied"], data["read_back"], data["old"], data["new"]) == (
+        "held_back", False, None, 25.0, 26.0)
+    assert [w[3] for w in fake.writes] == [250]
+
+
+async def test_no_event_when_already_so_or_invalid(hass, fake, writes_on, setup_integration):
+    events = async_capture_events(hass, EVENT_WRITTEN)
+    gate = _gate(setup_integration)
+    await gate.async_write("single_setpoint", 23.0)             # already so
+    with pytest.raises(ServiceValidationError):
+        await gate.async_write("heating_setpoint", 45)           # out of range
+    with pytest.raises(ServiceValidationError):
+        await gate.async_write("room_temperature", 20)           # not writable
+    gate.allowed = False
+    with pytest.raises(ServiceValidationError):
+        await gate.async_write("heating_setpoint", 20.5)         # writes disabled
+    await hass.async_block_till_done()
+    assert events == []
+
+
+async def test_the_log_records_failures(hass, fake, writes_on, setup_integration):
+    _fail(setup_integration, "write", FwecsaTransientError("timeout"))
+    with pytest.raises(HomeAssistantError):
+        await _gate(setup_integration).async_write("heating_setpoint", 20.5)
+    record = _gate(setup_integration).log[-1]
+    assert record["outcome"] == "no_answer" and "entry_id" not in record

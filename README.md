@@ -133,7 +133,8 @@ answer FC5 or FC6. A Home Assistant `modbus:` YAML setup needs
 `write_type: coils` and `write_registers: true` for the same reason.
 
 Every write reads the value first and skips it if it is already set, then
-writes it, reads it back, and fires `daikin_fwecsa_modbus_written`. A register
+writes it, reads it back, and fires `daikin_fwecsa_modbus_written` (see
+[Events](#events)). A register
 is written at most once every 3 s, and the unit at most 200 times a day.
 
 **Consent coils.** For each function there is an *enable … from MASTER* coil
@@ -147,6 +148,27 @@ Assistant should control.
 **When Home Assistant goes away**, the unit does what its parameter *ON/OFF and
 SUM/WIN with disconnected serial* says: back to the keyboard (factory), or hold
 the supervisor's last settings.
+
+### Events
+
+`daikin_fwecsa_modbus_written` fires once for every write the integration was
+asked to make, after the sequence ends and before any error reaches the caller,
+so an automation or a schedule can hear a failure that no one sees. Fields:
+`entry_id`, `at` (UTC, ISO), `key`, `table`, `address`, `old` (before the
+write, `null` if it could not be read), `new` (the value written), `read_back`
+(`null` if none), `applied` (true only for `applied`) and `outcome`:
+
+| `outcome` | When |
+|---|---|
+| `applied` | written and read back as written |
+| `not_applied` | answered, but the read-back is not the value written |
+| `no_answer` | a read or the write timed out, or the link was down |
+| `refused` | the unit answered with a Modbus exception |
+| `held_back` | the write limit above kept it from being sent |
+
+No event fires when the value is already set (nothing is written), or when a
+request is refused before anything is sent: writes off, not writable, out of
+range.
 
 ## Replacing a YAML modbus setup
 

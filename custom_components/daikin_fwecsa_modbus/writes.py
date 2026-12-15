@@ -96,14 +96,19 @@ class WriteGate:
                                           "maximum": str(spec.maximum), "step": str(spec.step)})
         raw = encode(reg, value)
         async with self._lock:
-            before = await self._read(reg)
+            before = await self._read(reg, key, raw, None, context)
             if before == raw:
                 self.coordinator.patch_register(reg.table, reg.address, before)
                 return  # already so: no write, no wear
-            self._rate_limit(key)
-            await self._send(reg, raw)
-            after = await self._read(reg)
-            self._note(key, reg, before, raw, after, context)
+            try:
+                self._rate_limit(key)
+            except HomeAssistantError:
+                self._report(key, reg, before, raw, None, "held_back", context)
+                raise
+            await self._send(reg, key, before, raw, context)
+            after = await self._read(reg, key, raw, before, context)
+            self._report(key, reg, before, raw, after,
+                         "applied" if after == raw else "not_applied", context)
         if after != raw:
             self._not_applied(key, reg, value, after)
 
@@ -130,34 +135,54 @@ class WriteGate:
         self._last_write[key] = now
         self._recent.append(now)
 
-    async def _read(self, reg: Reg) -> int:
+    async def _read(self, reg: Reg, key: str, raw: int, before: int | None,
+                    context: Context | None) -> int:
         coordinator = self.coordinator
         try:
-            (raw,) = await coordinator.bus.read(coordinator.slave, reg.table, reg.address, 1)
+            (value,) = await coordinator.bus.read(coordinator.slave, reg.table, reg.address, 1)
         except (FwecsaTransientError, FwecsaIllegalError) as err:
+            # Whatever the read before or the read back says, the sequence ends here:
+            # report it, then let the caller see the same error as always.
+            self._report(key, reg, before, raw, None, _outcome(err), context)
             raise HomeAssistantError(translation_domain=DOMAIN, translation_key="write_failed",
                                      translation_placeholders={"error": str(err)}) from err
-        return raw
+        return value
 
-    async def _send(self, reg: Reg, raw: int) -> None:
+    async def _send(self, reg: Reg, key: str, before: int, raw: int,
+                    context: Context | None) -> None:
         coordinator = self.coordinator
         try:
             await coordinator.bus.write(coordinator.slave, reg.table, reg.address, raw)
         except FwecsaIllegalError as err:
+            self._report(key, reg, before, raw, None, "refused", context)
             raise HomeAssistantError(translation_domain=DOMAIN, translation_key="write_refused",
                                      translation_placeholders={"code": str(err.code)}) from err
         except FwecsaTransientError as err:
+            self._report(key, reg, before, raw, None, "no_answer", context)
             raise HomeAssistantError(translation_domain=DOMAIN, translation_key="write_failed",
                                      translation_placeholders={"error": str(err)}) from err
 
-    def _note(self, key: str, reg: Reg, before: int, raw: int, after: int,
-              context: Context | None) -> None:
+    def _report(self, key: str, reg: Reg, before: int | None, raw: int, after: int | None,
+                outcome: str, context: Context | None) -> None:
+        """One record and one event per write sequence, whatever way it ended.
+
+        Fired before the caller's error is raised: a schedule's failure has no
+        one to see the error, so the event is how a failed write is heard.
+        """
         coordinator = self.coordinator
-        coordinator.patch_register(reg.table, reg.address, after)
+        if after is not None:
+            coordinator.patch_register(reg.table, reg.address, after)
         record = {"at": dt_util.utcnow().isoformat(), "key": key, "table": str(reg.table),
-                  "address": reg.address, "old": decode(reg, before), "new": decode(reg, raw),
-                  "read_back": decode(reg, after), "applied": after == raw}
+                  "address": reg.address,
+                  "old": None if before is None else decode(reg, before), "new": decode(reg, raw),
+                  "read_back": None if after is None else decode(reg, after),
+                  "applied": outcome == "applied", "outcome": outcome}
         self.log.append(record)
         coordinator.hass.bus.async_fire(
             EVENT_WRITTEN, {**record, "entry_id": coordinator.config_entry.entry_id},
             context=context)
+
+
+def _outcome(err: Exception) -> str:
+    # The unit answered with a Modbus exception, or it did not answer at all.
+    return "refused" if isinstance(err, FwecsaIllegalError) else "no_answer"
